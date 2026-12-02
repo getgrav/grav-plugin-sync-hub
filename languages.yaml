@@ -1,0 +1,22 @@
+en:
+  PLUGIN_SYNC_HUB:
+    STATUS: Hub status
+    SECTION_HUB: Hub
+    SECTION_CLIENTS: Browsers
+    PUBLIC_URL: Public hub URL
+    PUBLIC_URL_HELP: The base URL browsers connect to, without /events. Behind a reverse proxy this is usually a path on the site itself, such as https://example.com/.well-known/grav-sync. In local development it can be the hub directly, such as https://localhost:3002. Leave it blank to switch the hub off; Sync then uses the next transport.
+    INTERNAL_URL: Internal hub URL
+    INTERNAL_URL_HELP: The base URL PHP publishes to, normally http://127.0.0.1:3002 on the same server. Not used when a Unix socket is set.
+    SOCKET: Unix socket
+    SOCKET_HELP: Optional. When the hub listens on a Unix socket (--socket), PHP publishes through it instead of the internal URL.
+    PUBLISHER_SECRET: Publisher secret
+    PUBLISHER_SECRET_HELP: PHP sends this to the hub when publishing. It must match the hub's GRAV_SYNC_HUB_PUBLISHER_SECRET. `bin/plugin sync-hub install` generates it.
+    SUBSCRIBER_SECRET: Subscriber secret
+    SUBSCRIBER_SECRET_HELP: Signs the short-lived tokens browsers connect with. It must match the hub's GRAV_SYNC_HUB_SUBSCRIBER_SECRET and be different from the publisher secret. `bin/plugin sync-hub install` generates it.
+    TOKEN_TTL: Token lifetime
+    TOKEN_TTL_HELP: How long a browser's token lasts. When it runs out the hub closes the stream and the browser asks the site for a new one. Short is safer, since tokens travel in the URL.
+    SECONDS: seconds
+    ALLOWED_ORIGINS: Allowed origins
+    ALLOWED_ORIGINS_HELP: Only needed when browsers reach the hub on a different origin from the site, such as https://localhost:3002 in development. Add the site's own origin here (for example https://example.test). Applied the next time the hub starts.
+    LOAD_CLIENT: Load the browser client
+    LOAD_CLIENT_HELP: Adds sync-hub-client.js to frontend pages so plugins can call GravSyncHub.connect(). Switch it off if no plugin on the site uses the hub from the browser yet.

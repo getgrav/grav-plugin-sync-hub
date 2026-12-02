@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sync Hub client test</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 16px; background: #fff; color: #111; }
+  pre { background: #f4f4f5; padding: 8px; max-height: 60vh; overflow: auto; }
+  button { margin-right: 8px; }
+</style>
+</head>
+<body>
+<h1>Sync Hub client test</h1>
+<p>Loads a page's comments-pro realtime config (<code>?route=/blog</code> by default), connects with <code>GravSyncHub.connect()</code> and logs everything it receives. For development only; not part of the release zip.</p>
+<p>
+  <button id="type">Set typing</button>
+  <button id="stop">Leave</button>
+  <button id="close">Close</button>
+</p>
+<pre id="log"></pre>
+<script src="../../assets/js/sync-hub-client.js"></script>
+<script>
+  var log = function (line) {
+    var el = document.getElementById('log');
+    el.textContent += new Date().toISOString().slice(11, 23) + ' ' + line + '\n';
+  };
+  window.hubLog = [];
+  var route = new URLSearchParams(location.search).get('route') || '/blog';
+  var base = location.pathname.replace(/\/user\/plugins\/.*$/, '');
+  var configUrl = base + '/_comments' + route + '?action=realtime_config';
+  function getConfig() {
+    return fetch(configUrl, { credentials: 'same-origin' }).then(function (r) { return r.json(); });
+  }
+  getConfig().then(function (config) {
+    log('active transport: ' + config.active);
+    var hubCfg = config.transports && config.transports.hub;
+    var typingTopic = hubCfg ? hubCfg.topics[hubCfg.topics.length - 1] : '';
+    var hub = GravSyncHub.connect(config, {
+      onEvent: function (name, data, topic, meta) { window.hubLog.push({ kind: 'event', name: name, data: data, topic: topic, id: meta.id }); log('event ' + name + ' on ' + topic + ' #' + meta.id + ' ' + JSON.stringify(data)); },
+      onPresence: function (entry) { window.hubLog.push({ kind: 'presence', entry: entry }); log('presence ' + JSON.stringify(entry)); },
+      onReset: function () { window.hubLog.push({ kind: 'reset' }); log('reset: refetch state'); },
+      onError: function (err) { window.hubLog.push({ kind: 'error', err: err }); log('error ' + err.reason); },
+      getConfig: getConfig
+    });
+    window.hub = hub;
+    window.typingTopic = typingTopic;
+    log('client id ' + hub.clientId + ', typing topic ' + typingTopic);
+    document.getElementById('type').onclick = function () { hub.setPresence(typingTopic, { typing: true }); };
+    document.getElementById('stop').onclick = function () { hub.leave(typingTopic); };
+    document.getElementById('close').onclick = function () { hub.close(); log('closed'); };
+  });
+</script>
+</body>
+</html>

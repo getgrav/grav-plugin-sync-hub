@@ -1,0 +1,101 @@
+# Builds the grav-sync-hub binaries when a version tag is pushed and attaches
+# them, with SHA-256 sums, to the GitHub release for that tag. The archive
+# names are what `bin/plugin sync-hub install` downloads:
+#   grav-sync-hub_<version>_<os>_<arch>.tar.gz (and .zip for Windows), each with a .sha256
+name: Hub release
+
+on:
+  push:
+    tags: ['[0-9]+.[0-9]+.[0-9]+*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: hub
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hub
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  linux-windows:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnu
+      - uses: mlugg/setup-zig@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hub
+          key: zig
+      - run: hub/scripts/build-release.sh --only linux
+      - run: mv hub/dist dist-linux
+      - run: hub/scripts/build-release.sh --only windows
+      - run: mv hub/dist dist-windows
+      - name: The x86_64 Linux build runs and is static
+        run: |
+          bin=hub/target/x86_64-unknown-linux-musl/release/grav-sync-hub
+          "$bin" --version
+          file "$bin" | tee /dev/stderr | grep -Eq "static(ally|-pie) linked"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-windows
+          path: |
+            dist-linux/grav-sync-hub_*
+            dist-windows/grav-sync-hub_*
+
+  macos:
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hub
+      - run: hub/scripts/build-release.sh --only macos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: hub/dist/grav-sync-hub_*
+
+  release:
+    needs: [linux-windows, macos]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Collect and sum
+        run: |
+          mkdir dist
+          find artifacts -type f -name 'grav-sync-hub_*' -exec cp {} dist/ \;
+          cd dist
+          sha256sum $(ls | grep -v '\.sha256$') > SHA256SUMS
+          ls -l
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

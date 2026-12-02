@@ -1,0 +1,109 @@
+name: Sync Hub
+slug: sync-hub
+type: plugin
+version: 1.0.0
+description: A small native server-sent events hub for Grav Sync. Real-time comments, typing and presence without polling PHP, without Mercure. Falls back to polling when the hub isn't running.
+icon: tower-broadcast
+author:
+  name: Team Grav
+  email: devs@getgrav.org
+  url: https://getgrav.org
+homepage: https://github.com/getgrav/grav-plugin-sync-hub
+keywords: realtime, sse, sync, presence, hub
+bugs: https://github.com/getgrav/grav-plugin-sync-hub/issues
+license: MIT
+compatibility:
+  grav: ['1.7', '2.0']
+
+dependencies:
+  - { name: grav, version: '>=1.7.49' }
+  - { name: php, version: '>=8.1' }
+  - { name: sync, version: '>=1.1.9' }
+
+form:
+  validation: loose
+  fields:
+    enabled:
+      type: toggle
+      label: PLUGIN_ADMIN.PLUGIN_STATUS
+      highlight: 1
+      default: 1
+      options:
+        1: PLUGIN_ADMIN.ENABLED
+        0: PLUGIN_ADMIN.DISABLED
+      validate:
+        type: bool
+
+    _status:
+      type: display
+      label: PLUGIN_SYNC_HUB.STATUS
+      markdown: true
+      data-content@: '\Grav\Plugin\SyncHub\HubClient::statusLine'
+
+    section_hub:
+      type: section
+      title: PLUGIN_SYNC_HUB.SECTION_HUB
+      underline: true
+
+    hub.public_url:
+      type: text
+      label: PLUGIN_SYNC_HUB.PUBLIC_URL
+      placeholder: https://example.com/.well-known/grav-sync
+      help: PLUGIN_SYNC_HUB.PUBLIC_URL_HELP
+
+    hub.internal_url:
+      type: text
+      label: PLUGIN_SYNC_HUB.INTERNAL_URL
+      placeholder: http://127.0.0.1:3002
+      help: PLUGIN_SYNC_HUB.INTERNAL_URL_HELP
+
+    hub.socket:
+      type: text
+      label: PLUGIN_SYNC_HUB.SOCKET
+      placeholder: /run/grav-sync-hub/hub.sock
+      help: PLUGIN_SYNC_HUB.SOCKET_HELP
+
+    hub.publisher_secret:
+      type: password
+      label: PLUGIN_SYNC_HUB.PUBLISHER_SECRET
+      help: PLUGIN_SYNC_HUB.PUBLISHER_SECRET_HELP
+
+    hub.subscriber_secret:
+      type: password
+      label: PLUGIN_SYNC_HUB.SUBSCRIBER_SECRET
+      help: PLUGIN_SYNC_HUB.SUBSCRIBER_SECRET_HELP
+
+    section_clients:
+      type: section
+      title: PLUGIN_SYNC_HUB.SECTION_CLIENTS
+      underline: true
+
+    token_ttl_seconds:
+      type: number
+      label: PLUGIN_SYNC_HUB.TOKEN_TTL
+      default: 600
+      size: x-small
+      append: PLUGIN_SYNC_HUB.SECONDS
+      help: PLUGIN_SYNC_HUB.TOKEN_TTL_HELP
+      validate:
+        type: int
+        min: 60
+        max: 86400
+
+    allowed_origins:
+      type: array
+      label: PLUGIN_SYNC_HUB.ALLOWED_ORIGINS
+      value_only: true
+      placeholder_value: https://example.com
+      help: PLUGIN_SYNC_HUB.ALLOWED_ORIGINS_HELP
+
+    load_client:
+      type: toggle
+      label: PLUGIN_SYNC_HUB.LOAD_CLIENT
+      help: PLUGIN_SYNC_HUB.LOAD_CLIENT_HELP
+      default: 1
+      options:
+        1: PLUGIN_ADMIN.YES
+        0: PLUGIN_ADMIN.NO
+      validate:
+        type: bool

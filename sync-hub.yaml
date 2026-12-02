@@ -1,0 +1,33 @@
+enabled: true
+
+hub:
+  # Base URL browsers use, e.g. https://example.com/.well-known/grav-sync behind
+  # a reverse proxy, or https://localhost:3002 in local development.
+  public_url: ''
+  # Base URL PHP publishes to. Ignored when `socket` is set.
+  internal_url: 'http://127.0.0.1:3002'
+  # Optional Unix socket PHP publishes through instead of internal_url.
+  socket: ''
+  # Where the hub listens. Used by `bin/plugin sync-hub start` and `enable`.
+  listen: '127.0.0.1:3002'
+  publisher_secret: ''
+  subscriber_secret: ''
+
+# Lifetime of the subscriber tokens browsers get (seconds).
+token_ttl_seconds: 600
+
+# Seconds a presence entry (typing, viewing) lives without a heartbeat.
+# Given to the hub when it starts and to browsers in their config.
+presence_ttl_seconds: 30
+
+# Origins allowed to use the hub from another origin. Empty means the hub is
+# only used from the site's own origin (it sits behind the same host).
+allowed_origins: []
+
+# Add the browser client (GravSyncHub) to frontend pages.
+load_client: true
+
+# Where `bin/plugin sync-hub install` downloads release archives from.
+# {version}, {os} and {arch} are filled in; the archive's .sha256 sits next to it.
+release_url: 'https://github.com/getgrav/grav-plugin-sync-hub/releases/download/{version}/grav-sync-hub_{version}_{os}_{arch}.tar.gz'
+release_version: '1.0.0'

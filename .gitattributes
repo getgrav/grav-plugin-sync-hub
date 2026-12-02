@@ -1,0 +1,6 @@
+# Development files stay out of the plugin zip (git archive / GitHub release zips).
+/hub            export-ignore
+/tests          export-ignore
+/.github        export-ignore
+/.gitattributes export-ignore
+/.gitignore     export-ignore
