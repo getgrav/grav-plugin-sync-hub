@@ -15,7 +15,7 @@ Mercure works, and `sync-mercure` keeps working. For Grav it costs more than it 
 - There is no Windows build, and local development needs a certificate dance.
 - Typing and presence heartbeats still go browser to PHP to hub.
 
-Sync Hub is built for what Grav needs: topic-scoped HMAC tokens that PHP mints without a JWT library, `Last-Event-ID` replay from memory, presence that browsers post straight to the hub (identity comes from the token, so it can't be faked), and a plain `EventSource` client of about 9 KB unminified. Most real-time traffic never touches PHP.
+Sync Hub is built for what Grav needs: topic-scoped HMAC tokens that PHP mints without a JWT library, `Last-Event-ID` replay from memory, presence that browsers post straight to the hub (identity comes from the token, so it can't be faked), and a plain `EventSource` client of 8 KB (3.3 KB minified, 1.4 KB gzipped). Most real-time traffic never touches PHP.
 
 ## How it fits together
 
@@ -129,7 +129,7 @@ In Admin2 (or `user/config/plugins/sync-hub.yaml`):
 
 Changes to `hub.listen`, the secrets, `allowed_origins` or `presence_ttl_seconds` reach the hub the next time it starts (`stop` then `start`, or `enable` again).
 
-The hub binary also takes flags or environment variables directly; `grav-sync-hub --help` lists them all (replay buffer size and age, connection and topic limits, keepalive, body size, log level, TLS files, Unix socket).
+The hub binary also takes flags or environment variables directly; `grav-sync-hub --help` lists them all (replay buffer size and age, connection and topic limits, keepalive, body size, worker threads, log level, TLS files, Unix socket). To pass one of them through `start` and `enable`, add it under `hub.extra_env`, for example `GRAV_SYNC_HUB_MAX_CONNECTIONS: '20000'`.
 
 ## Security model
 
@@ -139,6 +139,17 @@ The hub binary also takes flags or environment variables directly; `grav-sync-hu
 - **Identity.** A presence entry's `sub` and `name` come only from the token, never from the request body (the hub refuses a body with unknown fields). A client id belongs to the identity that first used it, so another user can't change or remove someone else's entry. Guests have no `sub`, so guests can't be told apart from each other by the hub.
 - **When the token runs out** while a stream is open, the hub sends `event: auth-expired` and closes it; the client fetches a new token and resumes from its last event id.
 - **Limits.** 10,000 connections, 32 topics per stream, 256 KB publish bodies, 2 KB presence state, 5 presence posts per second per client id. All adjustable.
+
+## Performance
+
+Measured on an Apple M4 Max (14 cores) with the load client on the same machine, hub defaults (4 worker threads), 100 publishes a second for 30 seconds (`hub/examples/load.rs`):
+
+| Subscribers | Delivered | Latency p50 / p99 | Hub CPU | Hub memory |
+| --- | --- | --- | --- | --- |
+| 5,000 on one topic (500,000 deliveries a second) | 15,000,000 of 15,000,000, no resets | 49 ms / 71 ms | 1.6 cores | 171 MiB with every stream open |
+| 1,000 topics with 5 each | 15,000 of 15,000 | 0.23 ms / 1.7 ms | 3% of a core | 171 MiB |
+
+Memory is about 34 KB per open stream, almost all of it connection buffers. On one busy topic latency is the time it takes to write one event to every stream; real sites spread readers over many pages, which is the second row.
 
 ## Limits
 

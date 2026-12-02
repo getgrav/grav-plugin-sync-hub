@@ -15,19 +15,20 @@ use axum::extract::{DefaultBodyLimit, RawQuery, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use futures_util::stream::{self, SelectAll, StreamExt};
+use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::sync::watch;
 use tokio::time::{Instant as TokioInstant, Interval, Sleep};
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::mpsc;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 const MAX_TOPIC_LEN: usize = 512;
@@ -42,13 +43,12 @@ pub struct AppState {
     max_topics: usize,
     keepalive: Duration,
     retry_ms: u64,
-    shutdown: watch::Receiver<bool>,
 }
 
 pub type Shared = Arc<AppState>;
 
 impl AppState {
-    pub fn new(cfg: &Config, hub: Arc<Hub>, shutdown: watch::Receiver<bool>) -> Shared {
+    pub fn new(cfg: &Config, hub: Arc<Hub>) -> Shared {
         Arc::new(AppState {
             hub,
             publisher_secret: cfg.publisher_secret.as_bytes().to_vec(),
@@ -56,7 +56,6 @@ impl AppState {
             max_topics: cfg.max_topics,
             keepalive: cfg.keepalive(),
             retry_ms: cfg.retry_ms,
-            shutdown,
         })
     }
 
@@ -239,16 +238,89 @@ fn parse_events_query(raw: Option<&str>) -> EventsQuery {
     q
 }
 
-/// Per-stream state driven by `stream::unfold`.
-struct Conn {
+/// Most frames written in one go when several are waiting.
+const MAX_BATCH_FRAMES: usize = 64;
+
+/// One subscriber's event stream. Polled by hyper whenever it can write.
+///
+/// The stream's queue is read first and everything already waiting is
+/// written as one chunk; the expiry and keepalive timers are only looked at
+/// when nothing is waiting. Shutdown arrives as a close event in the same
+/// queue, so a delivery costs one wake-up and no shared locks.
+struct EventStream {
     pending: VecDeque<Bytes>,
-    live: SelectAll<Pin<Box<dyn futures_util::Stream<Item = Bytes> + Send>>>,
+    rx: mpsc::Receiver<Arc<crate::hub::Event>>,
+    lagged: Arc<AtomicBool>,
     keepalive: Interval,
     expiry: Pin<Box<Sleep>>,
-    shutdown: watch::Receiver<bool>,
     done: bool,
     _subscription: SubscriberGuard,
     _connection: ConnectionGuard,
+}
+
+impl Stream for EventStream {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        if let Some(b) = this.pending.pop_front() {
+            return Poll::Ready(Some(Ok(b)));
+        }
+        if this.done {
+            return Poll::Ready(None);
+        }
+
+        let mut first: Option<Bytes> = None;
+        let mut batch: Option<Vec<u8>> = None;
+        let mut n = 0;
+        while n < MAX_BATCH_FRAMES {
+            match this.rx.poll_recv(cx) {
+                Poll::Ready(Some(ev)) if !ev.close => {
+                    let b = ev.frame.clone();
+                    n += 1;
+                    match (&mut first, &mut batch) {
+                        (None, _) => first = Some(b),
+                        (Some(f), None) => {
+                            let mut v = Vec::with_capacity(f.len() + b.len());
+                            v.extend_from_slice(f);
+                            v.extend_from_slice(&b);
+                            batch = Some(v);
+                        }
+                        (Some(_), Some(v)) => v.extend_from_slice(&b),
+                    }
+                }
+                Poll::Ready(_) => {
+                    this.done = true;
+                    break;
+                }
+                Poll::Pending => break,
+            }
+        }
+        // The queue overflowed at some point: events were dropped, so the
+        // client has to refetch. Sent once the backlog is written.
+        if first.is_none() && !this.done && this.lagged.swap(false, Ordering::AcqRel) {
+            return Poll::Ready(Some(Ok(Bytes::from_static(RESET_FRAME))));
+        }
+        if let Some(v) = batch {
+            return Poll::Ready(Some(Ok(Bytes::from(v))));
+        }
+        if let Some(b) = first {
+            return Poll::Ready(Some(Ok(b)));
+        }
+        if this.done {
+            return Poll::Ready(None);
+        }
+        if this.expiry.as_mut().poll(cx).is_ready() {
+            // Tell the client before closing, so it fetches a new token
+            // instead of reconnecting with the old one.
+            this.done = true;
+            return Poll::Ready(Some(Ok(Bytes::from_static(AUTH_EXPIRED_FRAME))));
+        }
+        if this.keepalive.poll_tick(cx).is_ready() {
+            return Poll::Ready(Some(Ok(Bytes::from_static(KEEPALIVE_FRAME))));
+        }
+        Poll::Pending
+    }
 }
 
 const RESET_FRAME: &[u8] = b"event: reset\ndata: {}\n\n";
@@ -301,51 +373,19 @@ async fn events(State(st): State<Shared>, headers: HeaderMap, RawQuery(raw): Raw
     }
     pending.extend(sub.replay.iter().map(|e| e.frame.clone()));
 
-    let mut live = SelectAll::new();
-    for rx in sub.receivers {
-        let s: Pin<Box<dyn futures_util::Stream<Item = Bytes> + Send>> =
-            Box::pin(BroadcastStream::new(rx).map(|item| match item {
-                Ok(ev) => ev.frame.clone(),
-                // Fell behind: the client refetches instead of the hub waiting.
-                Err(BroadcastStreamRecvError::Lagged(_)) => Bytes::from_static(RESET_FRAME),
-            }));
-        live.push(s);
-    }
 
     let now = TokioInstant::now();
     let until_expiry = Duration::from_secs(claims.exp.saturating_sub(unix_secs()));
-    let conn = Conn {
+    let body = EventStream {
         pending,
-        live,
+        rx: sub.rx,
+        lagged: sub.lagged,
         keepalive: tokio::time::interval_at(now + st.keepalive, st.keepalive),
         expiry: Box::pin(tokio::time::sleep_until(now + until_expiry)),
-        shutdown: st.shutdown.clone(),
         done: false,
         _subscription: sub.guard,
         _connection: connection,
     };
-
-    let body = stream::unfold(conn, |mut c| async move {
-        if let Some(b) = c.pending.pop_front() {
-            return Some((Ok::<Bytes, Infallible>(b), c));
-        }
-        if c.done {
-            return None;
-        }
-        let next = tokio::select! {
-            biased;
-            _ = c.shutdown.changed() => None,
-            _ = &mut c.expiry => {
-                // Tell the client before closing, so it fetches a new token
-                // instead of reconnecting with the old one.
-                c.done = true;
-                Some(Bytes::from_static(AUTH_EXPIRED_FRAME))
-            }
-            item = c.live.next() => item,
-            _ = c.keepalive.tick() => Some(Bytes::from_static(KEEPALIVE_FRAME)),
-        };
-        next.map(|b| (Ok(b), c))
-    });
 
     Response::builder()
         .status(StatusCode::OK)
@@ -466,8 +506,7 @@ mod tests {
     #[test]
     fn publisher_auth_is_exact() {
         let cfg = Config::for_secrets("publisher-secret-123", "subscriber-secret-456");
-        let (_tx, rx) = watch::channel(false);
-        let st = AppState::new(&cfg, Hub::new(&cfg), rx);
+        let st = AppState::new(&cfg, Hub::new(&cfg));
         let mut h = HeaderMap::new();
         assert!(!st.publisher_ok(&h));
         h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer publisher-secret-123"));

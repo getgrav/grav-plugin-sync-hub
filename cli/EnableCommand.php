@@ -37,10 +37,12 @@ class EnableCommand extends HubCommandBase
         }
 
         $this->ensureConfig();
-        // A hub from `start` would hold the port the service needs.
+        // A hub from `start`, or this site's service from an earlier
+        // `enable`, would hold the port the service needs.
         if ($this->runningPid() > 0) {
             $this->stopProcess($io);
         }
+        $this->stopService($manager);
         $this->resolvePort($io);
         $env = $this->writeEnvFile();
 
@@ -64,6 +66,22 @@ class EnableCommand extends HubCommandBase
         $io->success('The hub runs as a service and answers on ' . $this->listenAddress() . '.');
         $io->writeln('Remove it with: bin/plugin sync-hub disable');
         return 0;
+    }
+
+    /** Stop this site's service if it is loaded, and wait for its port to free up. */
+    private function stopService(string $manager): void
+    {
+        if ($manager === 'launchd') {
+            $this->runShell('launchctl bootout ' . $this->launchdDomain() . '/' . escapeshellarg($this->launchdLabel()) . ' 2>/dev/null');
+        } elseif (is_file($this->systemdUnitPath($manager === 'systemd-system'))) {
+            $ctl = $manager === 'systemd-system' ? 'systemctl' : 'systemctl --user';
+            $this->runShell($ctl . ' stop ' . escapeshellarg($this->serviceName() . '.service') . ' 2>/dev/null');
+        }
+        $listen = $this->listenAddress();
+        $host = trim(substr($listen, 0, (int)strrpos($listen, ':')) ?: '127.0.0.1', '[]');
+        for ($i = 0; $i < 30 && !$this->portIsFree($host, $this->portOf($listen)); $i++) {
+            usleep(100_000);
+        }
     }
 
     private function enableSystemd(SymfonyStyle $io, string $bin, string $env, bool $system): int
@@ -138,6 +156,7 @@ class EnableCommand extends HubCommandBase
             . '  <key>WorkingDirectory</key><string>' . $esc($this->getDataDir()) . "</string>\n"
             . "  <key>RunAtLoad</key><true/>\n"
             . "  <key>KeepAlive</key><true/>\n"
+            . "  <key>ThrottleInterval</key><integer>2</integer>\n"
             . "  <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>65536</integer></dict>\n"
             . '  <key>StandardOutPath</key><string>' . $esc($this->logFile()) . "</string>\n"
             . '  <key>StandardErrorPath</key><string>' . $esc($this->logFile()) . "</string>\n"

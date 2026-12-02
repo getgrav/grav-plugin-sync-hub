@@ -393,9 +393,8 @@ async fn unix_socket_publishing() {
     use grav_sync_hub::hub::Hub;
     use grav_sync_hub::server::{AppState, socket_router};
     let cfg = Config::for_secrets(PUB, SUB);
-    let (_tx, rx) = tokio::sync::watch::channel(false);
     let hub = Hub::new(&cfg);
-    let state = AppState::new(&cfg, hub.clone(), rx);
+    let state = AppState::new(&cfg, hub.clone());
     let dir = std::env::temp_dir().join(format!("grav-sync-hub-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("hub.sock");

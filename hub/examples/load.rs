@@ -188,7 +188,7 @@ async fn main() {
     // Connect in waves so the listen backlog never overflows.
     println!("connecting {} subscribers over {} topic(s)...", a.subscribers, a.topics);
     let started = Instant::now();
-    let gate = Arc::new(Semaphore::new(200));
+    let gate = Arc::new(Semaphore::new(100));
     for i in 0..a.subscribers {
         let topic = topics[i % a.topics].clone();
         let token = sign(

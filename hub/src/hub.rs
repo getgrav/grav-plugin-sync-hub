@@ -5,10 +5,13 @@
 //! previous run of the hub are always lower than anything this run hands
 //! out; a client that comes back with one of them gets `reset`.
 //!
-//! Each topic keeps a broadcast channel for live delivery and a ring buffer
-//! for replay. An id is assigned, buffered and sent while holding the
-//! topic's lock, so a subscriber that snapshots the buffer and subscribes
-//! under the same lock sees every event exactly once, in order.
+//! Each open stream has its own bounded queue, and each topic keeps the
+//! queues of the streams listening to it plus a ring buffer for replay. A
+//! publish assigns the id, buffers the event and pushes it into every
+//! listener's queue while holding the topic's lock, so a stream that
+//! snapshots the buffer and registers under the same lock sees every event
+//! exactly once, in order. Listeners never share a lock with each other: one
+//! shared channel per topic made 5,000 listeners queue on its mutex.
 //!
 //! `floor` is the highest id that may be missing from a topic's buffer
 //! (evicted, or published before the topic was last created). A client
@@ -22,11 +25,12 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::broadcast;
+use std::sync::atomic::AtomicBool;
+use tokio::sync::mpsc;
 
-/// Capacity of each topic's live channel. A subscriber this far behind is
-/// told to `reset` instead of slowing publishers down.
-const LIVE_CAPACITY: usize = 256;
+/// Capacity of each stream's queue. A stream this far behind is told to
+/// `reset` instead of slowing publishers down.
+const QUEUE_CAPACITY: usize = 256;
 /// Presence posts allowed per client id per second.
 const PRESENCE_RATE: u32 = 5;
 /// Largest presence state, serialized.
@@ -52,6 +56,8 @@ pub struct Event {
     pub id: Option<u64>,
     pub frame: Bytes,
     pub at: Instant,
+    /// Sent by `close_streams()`: the stream that receives it ends.
+    pub close: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -83,16 +89,40 @@ pub enum PresenceError {
     NotOwner,
 }
 
+/// A stream's queue as a topic sees it.
+struct Listener {
+    tx: mpsc::Sender<Arc<Event>>,
+    lagged: Arc<AtomicBool>,
+}
+
 struct TopicInner {
     buffer: VecDeque<Arc<Event>>,
     floor: u64,
     presence: HashMap<String, PresenceEntry>,
+    listeners: HashMap<u64, Listener>,
     last_active: Instant,
+}
+
+impl TopicInner {
+    /// Hand an event to every listener. A full queue marks its stream as
+    /// lagged (it sends `reset` once it catches up); a closed one is dropped.
+    fn fan_out(&mut self, ev: &Arc<Event>) {
+        let mut gone = Vec::new();
+        for (id, l) in &self.listeners {
+            match l.tx.try_send(ev.clone()) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => l.lagged.store(true, Ordering::Release),
+                Err(mpsc::error::TrySendError::Closed(_)) => gone.push(*id),
+            }
+        }
+        for id in gone {
+            self.listeners.remove(&id);
+        }
+    }
 }
 
 pub struct Topic {
     name: Arc<str>,
-    tx: broadcast::Sender<Arc<Event>>,
     inner: Mutex<TopicInner>,
     subscribers: AtomicUsize,
 }
@@ -112,12 +142,17 @@ impl Topic {
 pub struct Subscription {
     pub replay: Vec<Arc<Event>>,
     pub reset: bool,
-    pub receivers: Vec<broadcast::Receiver<Arc<Event>>>,
+    /// Live events for every subscribed topic.
+    pub rx: mpsc::Receiver<Arc<Event>>,
+    /// Set when the queue overflowed and events were dropped.
+    pub lagged: Arc<AtomicBool>,
     pub guard: SubscriberGuard,
 }
 
-/// Keeps a topic alive while someone listens to it.
+/// Keeps a topic alive while someone listens to it, and takes the stream's
+/// queue off its topics when the stream ends.
 pub struct SubscriberGuard {
+    id: u64,
     topics: Vec<Arc<Topic>>,
 }
 
@@ -125,8 +160,11 @@ impl Drop for SubscriberGuard {
     fn drop(&mut self) {
         let now = Instant::now();
         for t in &self.topics {
+            let mut inner = lock(&t.inner);
+            inner.listeners.remove(&self.id);
+            inner.last_active = now;
+            drop(inner);
             t.subscribers.fetch_sub(1, Ordering::AcqRel);
-            lock(&t.inner).last_active = now;
         }
     }
 }
@@ -160,6 +198,7 @@ pub struct Hub {
     pub presence_ttl: Duration,
     pub max_connections: usize,
     seq: AtomicU64,
+    next_stream: AtomicU64,
     topics: Mutex<HashMap<Arc<str>, Arc<Topic>>>,
     connections: AtomicUsize,
     rate: Mutex<HashMap<String, (Instant, u32)>>,
@@ -174,6 +213,7 @@ impl Hub {
             presence_ttl: cfg.presence_ttl(),
             max_connections: cfg.max_connections,
             seq: AtomicU64::new(unix_ms().saturating_mul(1000)),
+            next_stream: AtomicU64::new(1),
             topics: Mutex::new(HashMap::new()),
             connections: AtomicUsize::new(0),
             rate: Mutex::new(HashMap::new()),
@@ -193,15 +233,14 @@ impl Hub {
         let t = match topics.get(name) {
             Some(t) => t.clone(),
             None => {
-                let (tx, _) = broadcast::channel(LIVE_CAPACITY);
                 let name: Arc<str> = Arc::from(name);
                 let t = Arc::new(Topic {
                     name: name.clone(),
-                    tx,
                     inner: Mutex::new(TopicInner {
                         buffer: VecDeque::new(),
                         floor: self.last_id(),
                         presence: HashMap::new(),
+                        listeners: HashMap::new(),
                         last_active: Instant::now(),
                     }),
                     subscribers: AtomicUsize::new(0),
@@ -241,7 +280,7 @@ impl Hub {
         frame.push_str("\ndata: ");
         frame.push_str(&body);
         frame.push_str("\n\n");
-        let ev = Arc::new(Event { id: Some(id), frame: Bytes::from(frame), at: now });
+        let ev = Arc::new(Event { id: Some(id), frame: Bytes::from(frame), at: now, close: false });
         inner.buffer.push_back(ev.clone());
         while inner.buffer.len() > self.replay_size {
             if let Some(old) = inner.buffer.pop_front() {
@@ -250,8 +289,7 @@ impl Hub {
         }
         t.prune(&mut inner, self.replay_max_age, now);
         inner.last_active = now;
-        // No receivers is fine: the event still sits in the buffer.
-        let _ = t.tx.send(ev);
+        inner.fan_out(&ev);
         id
     }
 
@@ -260,7 +298,9 @@ impl Hub {
         let now = Instant::now();
         let mut replay = Vec::new();
         let mut reset = false;
-        let mut receivers = Vec::with_capacity(topics.len());
+        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+        let lagged = Arc::new(AtomicBool::new(false));
+        let stream_id = self.next_stream.fetch_add(1, Ordering::Relaxed);
         let mut held = Vec::with_capacity(topics.len());
         let current = self.last_id();
         if let Some(last) = last_id {
@@ -275,7 +315,7 @@ impl Hub {
                 let mut inner = lock(&t.inner);
                 t.prune(&mut inner, self.replay_max_age, now);
                 inner.last_active = now;
-                receivers.push(t.tx.subscribe());
+                inner.listeners.insert(stream_id, Listener { tx: tx.clone(), lagged: lagged.clone() });
                 if let Some(last) = last_id {
                     if last < inner.floor {
                         reset = true;
@@ -286,7 +326,7 @@ impl Hub {
             held.push(t);
         }
         replay.sort_by_key(|e| e.id);
-        Subscription { replay, reset, receivers, guard: SubscriberGuard { topics: held } }
+        Subscription { replay, reset, rx, lagged, guard: SubscriberGuard { id: stream_id, topics: held } }
     }
 
     /// One presence post per client id may come through every 1/PRESENCE_RATE s on average.
@@ -307,7 +347,7 @@ impl Hub {
             None => serde_json::json!({ "topic": topic, "client_id": client_id, "identity": identity, "left": true }),
         };
         let frame = format!("event: presence\ndata: {body}\n\n");
-        Arc::new(Event { id: None, frame: Bytes::from(frame), at: Instant::now() })
+        Arc::new(Event { id: None, frame: Bytes::from(frame), at: Instant::now(), close: false })
     }
 
     /// Set a client's presence state. Fans out only when something changed,
@@ -332,7 +372,7 @@ impl Hub {
         inner.presence.insert(client_id.to_string(), PresenceEntry { identity, state, expires: now + ttl });
         inner.last_active = now;
         if let Some(frame) = frame {
-            let _ = t.tx.send(frame);
+            inner.fan_out(&frame);
         }
         Ok(())
     }
@@ -347,7 +387,8 @@ impl Hub {
         }
         if let Some(e) = inner.presence.remove(client_id) {
             inner.last_active = Instant::now();
-            let _ = t.tx.send(Self::presence_frame(topic, client_id, &e.identity, None));
+            let frame = Self::presence_frame(topic, client_id, &e.identity, None);
+            inner.fan_out(&frame);
         }
         Ok(())
     }
@@ -389,7 +430,8 @@ impl Hub {
                 .collect();
             for (id, identity) in expired {
                 inner.presence.remove(&id);
-                let _ = t.tx.send(Self::presence_frame(&t.name, &id, &identity, None));
+                let frame = Self::presence_frame(&t.name, &id, &identity, None);
+                inner.fan_out(&frame);
             }
             t.prune(&mut inner, self.replay_max_age, now);
         }
@@ -406,6 +448,16 @@ impl Hub {
             });
             drop(map);
             lock(&self.rate).retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(5));
+        }
+    }
+
+    /// End every open event stream (on shutdown). Goes through the topics'
+    /// own channels, so streams need no extra shutdown signal of their own.
+    pub fn close_streams(&self) {
+        let topics: Vec<Arc<Topic>> = lock(&self.topics).values().cloned().collect();
+        let close = Arc::new(Event { id: None, frame: Bytes::new(), at: Instant::now(), close: true });
+        for t in topics {
+            lock(&t.inner).fan_out(&close);
         }
     }
 
@@ -545,9 +597,34 @@ mod tests {
         let mut sub = hub.subscribe(&["a".into()], Some(a1 - 1));
         let a2 = hub.publish("a", "x", &json!(2));
         assert_eq!(ids(&sub), vec![a1]);
-        let live = sub.receivers[0].try_recv().unwrap();
+        let live = sub.rx.try_recv().unwrap();
         assert_eq!(live.id, Some(a2));
-        assert!(sub.receivers[0].try_recv().is_err());
+        assert!(sub.rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_full_queue_marks_the_stream_lagged_without_blocking() {
+        let hub = hub_with(10, 600, 30);
+        let mut sub = hub.subscribe(&["a".into()], None);
+        for i in 0..QUEUE_CAPACITY + 5 {
+            hub.publish("a", "x", &json!(i));
+        }
+        assert!(sub.lagged.load(Ordering::Acquire));
+        let mut n = 0;
+        while sub.rx.try_recv().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, QUEUE_CAPACITY);
+    }
+
+    #[test]
+    fn a_closed_stream_leaves_its_topics() {
+        let hub = hub_with(10, 600, 30);
+        let sub = hub.subscribe(&["a".into(), "b".into()], None);
+        assert_eq!(hub.stats().subscriptions, 2);
+        drop(sub);
+        assert_eq!(hub.stats().subscriptions, 0);
+        hub.publish("a", "x", &json!(1));
     }
 
     #[test]
@@ -557,14 +634,14 @@ mod tests {
         let andy = Identity { sub: Some("andy".into()), name: Some("Andy".into()) };
         let eve = Identity { sub: Some("eve".into()), name: Some("Andy".into()) };
         hub.set_presence("t", "c1", andy.clone(), json!({"typing": true}), Duration::from_secs(30)).unwrap();
-        let f = frame(&sub.receivers[0].try_recv().unwrap());
+        let f = frame(&sub.rx.try_recv().unwrap());
         assert!(f.starts_with("event: presence\n"));
         let data: Value = serde_json::from_str(f.lines().nth(1).unwrap().strip_prefix("data: ").unwrap()).unwrap();
         assert_eq!(data["identity"], json!({"sub": "andy", "name": "Andy"}));
         assert_eq!(data["state"], json!({"typing": true}));
         // Same state again: no new frame.
         hub.set_presence("t", "c1", andy.clone(), json!({"typing": true}), Duration::from_secs(30)).unwrap();
-        assert!(sub.receivers[0].try_recv().is_err());
+        assert!(sub.rx.try_recv().is_err());
         // Someone else can't take over or remove the entry.
         assert_eq!(
             hub.set_presence("t", "c1", eve.clone(), json!({"typing": false}), Duration::from_secs(30)),
@@ -575,7 +652,7 @@ mod tests {
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].identity, andy);
         hub.leave_presence("t", "c1", &andy).unwrap();
-        let f = frame(&sub.receivers[0].try_recv().unwrap());
+        let f = frame(&sub.rx.try_recv().unwrap());
         assert!(f.contains(r#""left":true"#));
         assert!(hub.presence_snapshot("t").is_empty());
     }
@@ -586,10 +663,10 @@ mod tests {
         let mut sub = hub.subscribe(&["t".into()], None);
         let who = Identity { sub: None, name: Some("Guest".into()) };
         hub.set_presence("t", "c1", who, json!({"typing": true}), Duration::from_millis(1)).unwrap();
-        let _ = sub.receivers[0].try_recv().unwrap();
+        let _ = sub.rx.try_recv().unwrap();
         std::thread::sleep(Duration::from_millis(5));
         hub.sweep(false);
-        let f = frame(&sub.receivers[0].try_recv().unwrap());
+        let f = frame(&sub.rx.try_recv().unwrap());
         assert!(f.contains(r#""left":true"#) && f.contains(r#""client_id":"c1""#), "{f}");
         assert!(hub.presence_snapshot("t").is_empty());
     }

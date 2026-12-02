@@ -435,6 +435,10 @@ abstract class HubCommandBase extends ConsoleCommand
             $io->note("Already running (pid {$pid}).");
             return 0;
         }
+        if ($this->client()->probe()) {
+            $io->note('A hub already answers at ' . ($this->client()->socketPath() ?: $this->client()->internalUrl()) . ' (the service from `enable`?). Nothing started.');
+            return 0;
+        }
         @unlink($this->pidFile());
         $this->resolvePort($io);
         $env = $this->writeEnvFile();

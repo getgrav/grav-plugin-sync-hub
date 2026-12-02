@@ -28,7 +28,7 @@ fn main() -> ExitCode {
     let ansi = std::io::IsTerminal::is_terminal(&std::io::stdout());
     tracing_subscriber::fmt().with_max_level(level).with_target(false).with_ansi(ansi).init();
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(cfg.worker_threads()).enable_all().build() {
         Ok(r) => r,
         Err(e) => {
             eprintln!("grav-sync-hub: cannot start runtime: {e}");
@@ -48,7 +48,7 @@ async fn run(cfg: Config) -> Result<(), String> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let hub = Hub::new(&cfg);
     spawn_sweeper(hub.clone(), shutdown_rx.clone());
-    let state = AppState::new(&cfg, hub, shutdown_rx.clone());
+    let state = AppState::new(&cfg, hub.clone());
 
     #[cfg(unix)]
     let socket_task = match &cfg.socket {
@@ -65,6 +65,8 @@ async fn run(cfg: Config) -> Result<(), String> {
 
     wait_for_signal().await;
     tracing::info!("shutting down");
+    // End the event streams first, or graceful shutdown waits on them forever.
+    hub.close_streams();
     let _ = shutdown_tx.send(true);
     let result = tcp.await.map_err(|e| e.to_string())?;
     #[cfg(unix)]

@@ -38,6 +38,7 @@ pub struct Running {
 
 impl Running {
     pub async fn stop(self) {
+        self.state.hub.close_streams();
         let _ = self.shutdown.send(true);
         let _ = self.task.await;
     }
@@ -48,7 +49,7 @@ pub fn start(cfg: &Config, listener: TcpListener) -> Running {
     let (tx, rx) = watch::channel(false);
     let hub = Hub::new(cfg);
     spawn_sweeper(hub.clone(), rx.clone());
-    let state = AppState::new(cfg, hub, rx.clone());
+    let state = AppState::new(cfg, hub);
     let app = server::router(state.clone(), cfg);
     let mut wait = rx;
     let task = tokio::spawn(async move {

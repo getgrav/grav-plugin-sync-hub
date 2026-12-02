@@ -70,6 +70,11 @@ pub struct Config {
     #[arg(long, env = "GRAV_SYNC_HUB_MAX_BODY", default_value_t = 262_144)]
     pub max_body: usize,
 
+    /// Worker threads. Default: the number of CPUs, at most 4. Fanning one
+    /// event out to thousands of streams is cheaper on a few threads than on many.
+    #[arg(long, env = "GRAV_SYNC_HUB_THREADS")]
+    pub threads: Option<usize>,
+
     /// Reconnect delay browsers are told to use, in milliseconds.
     #[arg(long, env = "GRAV_SYNC_HUB_RETRY_MS", default_value_t = 2_000)]
     pub retry_ms: u64,
@@ -113,6 +118,12 @@ impl Config {
             return Err("--presence-ttl must be at least 1 second".into());
         }
         Ok(())
+    }
+
+    pub fn worker_threads(&self) -> usize {
+        self.threads
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(4))
     }
 
     pub fn replay_max_age(&self) -> Duration {
