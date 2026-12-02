@@ -13,6 +13,7 @@ use tokio::time::timeout;
 
 const PUB: &str = "publisher-secret-for-integration";
 const SUB: &str = "subscriber-secret-for-integration";
+static NEXT_JTI: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 async fn start(tweak: impl FnOnce(&mut Config)) -> (SocketAddr, grav_sync_hub::Running) {
     let mut cfg = Config::for_secrets(PUB, SUB);
@@ -32,6 +33,7 @@ fn token(topics: &[&str], ttl: u64, sub: Option<&str>, name: Option<&str>, prese
             sub: sub.map(str::to_string),
             name: name.map(str::to_string),
             p: presence.then_some(true),
+            jti: Some(format!("t{}", NEXT_JTI.fetch_add(1, std::sync::atomic::Ordering::Relaxed))),
         },
     )
 }
@@ -233,10 +235,10 @@ async fn tokens_are_checked() {
     let forged = format!("{}.{}", for_b.split_once('.').unwrap().0, for_a.split_once('.').unwrap().1);
     assert_eq!(Sse::open(addr, &format!("topic=b&token={forged}"), None).await.status, 401);
     // Signed with the publisher secret instead.
-    let wrong = sign(PUB.as_bytes(), &Claims { v: 1, t: vec!["a".into()], exp: unix_secs() + 60, sub: None, name: None, p: None });
+    let wrong = sign(PUB.as_bytes(), &Claims { v: 1, t: vec!["a".into()], exp: unix_secs() + 60, sub: None, name: None, p: None, jti: None });
     assert_eq!(Sse::open(addr, &format!("topic=a&token={wrong}"), None).await.status, 401);
     // Expired.
-    let old = sign(SUB.as_bytes(), &Claims { v: 1, t: vec!["a".into()], exp: unix_secs() - 1, sub: None, name: None, p: None });
+    let old = sign(SUB.as_bytes(), &Claims { v: 1, t: vec!["a".into()], exp: unix_secs() - 1, sub: None, name: None, p: None, jti: None });
     assert_eq!(Sse::open(addr, &format!("topic=a&token={old}"), None).await.status, 401);
     // No token, no topic.
     assert_eq!(Sse::open(addr, "topic=a", None).await.status, 401);
@@ -290,7 +292,11 @@ async fn publish_auth_and_validation() {
 
 #[tokio::test]
 async fn presence_set_expire_leave_with_token_identity() {
-    let (addr, hub) = start(|c| c.presence_ttl = 1).await;
+    let (addr, hub) = start(|c| {
+        c.presence_ttl = 1;
+        c.presence_rate = 5;
+    })
+    .await;
     let topic = "comments-pro:blog/post:typing";
     let watcher = token(&[topic], 600, Some("bob"), Some("Bob"), false);
     let mut sse = Sse::open(addr, &format!("topic={}&token={watcher}", enc(topic)), None).await;
@@ -344,13 +350,80 @@ async fn presence_set_expire_leave_with_token_identity() {
     assert_eq!(d["client_id"], "c2");
     assert!(started.elapsed() < Duration::from_secs(4));
 
-    // Rate limit: the sixth post inside a second is refused.
+    // Rate limit: the sixth post inside a second is refused, whatever
+    // client id each one names: the limit is the token holder's.
     let mut codes = Vec::new();
-    for _ in 0..6 {
-        codes.push(post(json!({"token": andy, "topic": topic, "client_id": "c3", "state": {"typing": true}})).await.0);
+    for i in 0..6 {
+        codes.push(post(json!({"token": andy, "topic": topic, "client_id": format!("r{i}"), "state": {"typing": true}})).await.0);
     }
     assert_eq!(codes.iter().filter(|c| **c == 429).count(), 1, "{codes:?}");
     hub.stop().await;
+}
+
+#[tokio::test]
+async fn one_guest_token_cannot_fill_presence() {
+    let (addr, hub) = start(|c| {
+        c.presence_per_holder = 4;
+        c.presence_rate = 1_000;
+    })
+    .await;
+    let topic = "comments-pro:blog/post:typing";
+    let post = |body: Value| async move { http(addr, "POST", "/presence", &[], &body.to_string()).await.0 };
+    // A guest token (no sub, its own jti) posting fresh client ids.
+    let guest = token(&[topic], 600, None, Some("Guest"), true);
+    let mut codes = Vec::new();
+    for i in 0..10 {
+        codes.push(post(json!({"token": guest, "topic": topic, "client_id": format!("g{i}"), "state": {}, "ttl": 300})).await);
+    }
+    assert_eq!(codes, [200, 200, 200, 200, 429, 429, 429, 429, 429, 429]);
+    // Another guest token has its own allowance.
+    let other = token(&[topic], 600, None, Some("Guest"), true);
+    assert_eq!(post(json!({"token": other, "topic": topic, "client_id": "h0", "state": {}})).await, 200);
+    let auth = format!("Bearer {PUB}");
+    let stats: Value = serde_json::from_str(&http(addr, "GET", "/stats", &[("Authorization", &auth)], "").await.1).unwrap();
+    assert_eq!(stats["presence_entries"], 5);
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn presence_snapshot_carries_revisions() {
+    let (addr, hub) = start(|_| {}).await;
+    let topic = "t:typing";
+    let andy = token(&[topic], 600, Some("andy"), Some("Andy"), true);
+    let mut sse = Sse::open(addr, &format!("topic={}&token={andy}", enc(topic)), None).await;
+    let body = json!({"token": andy, "topic": topic, "client_id": "c1", "state": {"typing": true}}).to_string();
+    assert_eq!(http(addr, "POST", "/presence", &[], &body).await.0, 200);
+    let live = sse.next().await.unwrap().json();
+    let (_, snap) = http(addr, "GET", &format!("/presence?topic={}&token={andy}", enc(topic)), &[], "").await;
+    let snap: Value = serde_json::from_str(&snap).unwrap();
+    assert!(snap["rev"].as_u64().unwrap() >= live["rev"].as_u64().unwrap());
+    assert_eq!(snap["entries"][0]["rev"], live["rev"]);
+    let body = json!({"token": andy, "topic": topic, "client_id": "c1", "leave": true}).to_string();
+    assert_eq!(http(addr, "POST", "/presence", &[], &body).await.0, 200);
+    let left = sse.next().await.unwrap().json();
+    assert!(left["rev"].as_u64().unwrap() > snap["rev"].as_u64().unwrap());
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn shutdown_ends_streams_that_have_events_waiting() {
+    let (addr, hub) = start(|_| {}).await;
+    let t = token(&["a"], 600, None, None, false);
+    // A client that isn't reading while big events pile up behind it.
+    let mut sse = Sse::open(addr, &format!("topic=a&token={t}"), None).await;
+    let big = "x".repeat(200_000);
+    for _ in 0..300 {
+        publish(addr, json!({"topic": "a", "data": big})).await;
+    }
+    let stopping = tokio::spawn(hub.stop_within(Duration::from_secs(5)));
+    // Once it reads again, the stream ends instead of waiting for room in its queue.
+    let mut n = 0usize;
+    while sse.fill().await {
+        n += 1;
+        sse.buf.clear();
+    }
+    assert!(n > 0);
+    assert!(stopping.await.unwrap(), "stopped within the grace period");
 }
 
 #[tokio::test]
@@ -421,4 +494,96 @@ async fn unix_socket_publishing() {
     s.read_to_string(&mut out).await.unwrap();
     assert!(out.starts_with("HTTP/1.0 404"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The real binary, for startup and shutdown behaviour.
+mod binary {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    fn hub_cmd(listen: &str) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_grav-sync-hub"));
+        c.args(["--publisher-secret", PUB, "--subscriber-secret", SUB, "--listen", listen, "--log-level", "error"])
+            .env_clear()
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        c
+    }
+
+    fn wait_exit(child: &mut std::process::Child, within: Duration) -> Option<std::process::ExitStatus> {
+        let start = std::time::Instant::now();
+        while start.elapsed() < within {
+            if let Some(status) = child.try_wait().unwrap() {
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    #[test]
+    fn a_taken_port_exits_non_zero_at_once() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap().to_string();
+        let mut child = hub_cmd(&addr).spawn().unwrap();
+        let status = wait_exit(&mut child, Duration::from_secs(5));
+        if status.is_none() {
+            let _ = child.kill();
+        }
+        let status = status.expect("hub kept running without a listener");
+        assert!(!status.success());
+        let mut err = String::new();
+        std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
+        assert!(err.contains("cannot listen"), "{err}");
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_missing_certificate_exits_non_zero_at_once() {
+        let mut child = hub_cmd("127.0.0.1:0")
+            .args(["--tls-cert", "/nonexistent/cert.pem", "--tls-key", "/nonexistent/key.pem"])
+            .spawn()
+            .unwrap();
+        let status = wait_exit(&mut child, Duration::from_secs(5));
+        if status.is_none() {
+            let _ = child.kill();
+        }
+        assert!(!status.expect("hub kept running without TLS").success());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_exits_within_the_grace_period_despite_a_stuck_client() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let mut child = hub_cmd(&addr.to_string()).args(["--shutdown-grace", "2"]).spawn().unwrap();
+        let mut up = false;
+        for _ in 0..100 {
+            if TcpStream::connect(addr).await.is_ok() {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(up, "hub did not start");
+        // A client that never reads, with megabytes queued behind it.
+        let t = token(&["a"], 600, None, None, false);
+        let _stuck = Sse::open(addr, &format!("topic=a&token={t}"), None).await;
+        let big = "x".repeat(200_000);
+        for _ in 0..300 {
+            publish(addr, json!({"topic": "a", "data": big})).await;
+        }
+        let started = std::time::Instant::now();
+        assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+        let status = wait_exit(&mut child, Duration::from_secs(8));
+        if status.is_none() {
+            let _ = child.kill();
+        }
+        let status = status.expect("hub did not exit after SIGTERM");
+        assert!(status.success(), "{status:?}");
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+    }
 }

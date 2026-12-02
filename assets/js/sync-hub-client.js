@@ -3,7 +3,7 @@
  *
  *   var hub = GravSyncHub.connect(config, {
  *     onEvent: function (name, data, topic, meta) {},  // meta: {id, ts}
- *     onPresence: function (entry) {},  // {topic, client_id, identity: {sub, name}, state} or {..., left: true}
+ *     onPresence: function (entry) {},  // {topic, client_id, identity: {sub, name}, state, rev} or {..., left: true}
  *     onReset: function () {},          // events were missed: refetch your state
  *     onError: function (err) {},       // err.reason: 'auth' | 'unreachable'; refetch config or fall back to polling
  *     getConfig: function () {}         // optional: returns a Promise of a fresh config (new token)
@@ -21,6 +21,12 @@
  * then calls getConfig() and carries on from where it was, or reports
  * {reason: 'auth'} through onError when there is no getConfig. A stream
  * that keeps failing reports {reason: 'unreachable'}.
+ *
+ * Presence: every change carries a revision from the hub, and so does the
+ * snapshot fetched on each (re)connect. A snapshot older than a live change
+ * already reported can't bring a departed peer back, and peers missing from
+ * a newer snapshot are reported as left, so a reconnect tidies up anyone
+ * who went away while the stream was down.
  */
 (function (root) {
   'use strict';
@@ -46,6 +52,8 @@
     var closed = false;
     var refreshing = false;
     var presence = {};      // topic -> state we hold
+    var peers = {};         // topic -> client_id -> {rev, present, entry}, as reported to onPresence
+    var snapRev = {};       // topic -> revision of the newest snapshot applied
     var sent = {};          // topic -> JSON of the last state posted
     var heartbeat = null;
     var flushTimer = null;
@@ -80,9 +88,15 @@
         call('onEvent', msg.event, msg.data, msg.topic, { id: e.lastEventId, ts: msg.ts });
       };
       es.addEventListener('presence', function (e) {
-        try { call('onPresence', JSON.parse(e.data)); } catch (err) { /* ignore a bad frame */ }
+        var entry;
+        try { entry = JSON.parse(e.data); } catch (err) { return; }
+        applyLive(entry);
       });
-      es.addEventListener('reset', function () { call('onReset'); });
+      es.addEventListener('reset', function () {
+        call('onReset');
+        // Presence changes may have been dropped too.
+        if (handlers.onPresence) snapshot();
+      });
       es.addEventListener('auth-expired', function () { es.close(); renew('auth'); });
       es.onerror = function () {
         if (closed) return;
@@ -166,6 +180,47 @@
       if (!heartbeat) heartbeat = setInterval(function () { flush(true); }, Math.max(5, ttl / 2) * 1000);
     }
 
+    function peerMap(topic) {
+      return peers[topic] || (peers[topic] = {});
+    }
+
+    function applyLive(entry) {
+      if (!entry || !entry.topic || !entry.client_id) return;
+      var map = peerMap(entry.topic);
+      var rev = +entry.rev || 0;
+      var known = map[entry.client_id];
+      // A snapshot already told us something newer about this peer.
+      if (known && rev && known.rev >= rev) return;
+      map[entry.client_id] = { rev: rev, present: !entry.left, entry: entry };
+      call('onPresence', entry);
+    }
+
+    function applySnapshot(topic, snap) {
+      var rev = +snap.rev || 0;
+      // An older snapshot that arrived late has nothing we don't know.
+      if (rev && snapRev[topic] && rev <= snapRev[topic]) return;
+      if (rev) snapRev[topic] = rev;
+      var map = peerMap(topic);
+      var listed = {};
+      snap.entries.forEach(function (entry) {
+        entry.topic = topic;
+        listed[entry.client_id] = true;
+        var known = map[entry.client_id];
+        if (known && known.rev >= (+entry.rev || 0)) return;
+        map[entry.client_id] = { rev: +entry.rev || 0, present: true, entry: entry };
+        call('onPresence', entry);
+      });
+      Object.keys(map).forEach(function (id) {
+        var known = map[id];
+        // Not in the snapshot and not changed since it was taken: gone.
+        if (listed[id] || known.rev > rev) return;
+        delete map[id];
+        if (known.present) {
+          call('onPresence', { topic: topic, client_id: id, identity: known.entry.identity || {}, left: true, rev: rev });
+        }
+      });
+    }
+
     function snapshot() {
       if (!cfg.presenceUrl) return;
       (cfg.topics || []).forEach(function (topic) {
@@ -175,11 +230,7 @@
         fetch(u.toString(), { credentials: 'omit' })
           .then(function (r) { return r.ok ? r.json() : null; })
           .then(function (snap) {
-            if (!snap || !snap.entries) return;
-            snap.entries.forEach(function (entry) {
-              entry.topic = topic;
-              call('onPresence', entry);
-            });
+            if (snap && snap.entries) applySnapshot(topic, snap);
           }, function () {});
       });
     }

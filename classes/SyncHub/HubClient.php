@@ -15,7 +15,7 @@ use RuntimeException;
  * through Sync's transport.
  *
  * Tokens are `base64url(payload) . "." . base64url(HMAC-SHA256(subscriber_secret, base64url(payload)))`
- * with the payload `{v: 1, t: [topics], exp, sub?, name?, p?}`. The hub
+ * with the payload `{v: 1, t: [topics], exp, sub?, name?, p?, jti}`. The hub
  * takes a subscriber's identity (sub, name) from the token only, never from
  * anything the browser sends.
  */
@@ -134,6 +134,9 @@ final class HubClient
         if ($presence) {
             $payload['p'] = true;
         }
+        // A random id per token: the hub counts presence entries and rate
+        // limits by `sub`, or by this for guests, who have no `sub`.
+        $payload['jti'] = self::base64url(random_bytes(12));
 
         $encoded = self::base64url((string)json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
         $signature = self::base64url(hash_hmac('sha256', $encoded, $secret, true));

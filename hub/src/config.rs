@@ -54,6 +54,27 @@ pub struct Config {
     #[arg(long, env = "GRAV_SYNC_HUB_PRESENCE_TTL", default_value_t = 30)]
     pub presence_ttl: u64,
 
+    /// Presence posts allowed per second for one holder (a signed-in user,
+    /// or one guest token), over all of its client ids and topics.
+    #[arg(long, env = "GRAV_SYNC_HUB_PRESENCE_RATE", default_value_t = 20)]
+    pub presence_rate: u32,
+
+    /// Presence entries one holder may keep at once, over all topics.
+    #[arg(long, env = "GRAV_SYNC_HUB_PRESENCE_PER_HOLDER", default_value_t = 32)]
+    pub presence_per_holder: usize,
+
+    /// Presence entries one topic may keep at once.
+    #[arg(long, env = "GRAV_SYNC_HUB_PRESENCE_PER_TOPIC", default_value_t = 1_000)]
+    pub presence_per_topic: usize,
+
+    /// Presence entries the whole hub may keep at once.
+    #[arg(long, env = "GRAV_SYNC_HUB_PRESENCE_MAX", default_value_t = 20_000)]
+    pub presence_max: usize,
+
+    /// Seconds open streams get to finish on shutdown before the hub exits anyway.
+    #[arg(long, env = "GRAV_SYNC_HUB_SHUTDOWN_GRACE", default_value_t = 5)]
+    pub shutdown_grace: u64,
+
     /// Most event streams open at once.
     #[arg(long, env = "GRAV_SYNC_HUB_MAX_CONNECTIONS", default_value_t = 10_000)]
     pub max_connections: usize,
@@ -117,6 +138,13 @@ impl Config {
         if self.presence_ttl == 0 {
             return Err("--presence-ttl must be at least 1 second".into());
         }
+        if self.presence_rate == 0
+            || self.presence_per_holder == 0
+            || self.presence_per_topic == 0
+            || self.presence_max == 0
+        {
+            return Err("--presence-rate, --presence-per-holder, --presence-per-topic and --presence-max must be at least 1".into());
+        }
         Ok(())
     }
 
@@ -132,6 +160,19 @@ impl Config {
 
     pub fn presence_ttl(&self) -> Duration {
         Duration::from_secs(self.presence_ttl)
+    }
+
+    pub fn presence_limits(&self) -> crate::hub::PresenceLimits {
+        crate::hub::PresenceLimits {
+            rate: self.presence_rate,
+            per_holder: self.presence_per_holder,
+            per_topic: self.presence_per_topic,
+            total: self.presence_max,
+        }
+    }
+
+    pub fn shutdown_grace(&self) -> Duration {
+        Duration::from_secs(self.shutdown_grace)
     }
 
     pub fn keepalive(&self) -> Duration {

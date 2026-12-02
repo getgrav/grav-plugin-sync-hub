@@ -102,6 +102,42 @@ abstract class HubCommandBase extends ConsoleCommand
         return $pid > 0 && function_exists('posix_kill') && @posix_kill($pid, 0);
     }
 
+    /**
+     * A live pid that is this site's hub: its command line is our binary
+     * with our env file. After a crash the pid in the file can belong to
+     * another process; that one is never reported as the hub or signalled.
+     */
+    protected function pidIsOurs(int $pid): bool
+    {
+        if (!$this->pidAlive($pid)) {
+            return false;
+        }
+        $command = $this->processCommand($pid);
+        return $command !== null && self::isHubCommand($command, $this->binPath(), $this->envFile());
+    }
+
+    /** Command line of a process, or null when it can't be read. */
+    protected function processCommand(int $pid): ?string
+    {
+        $proc = "/proc/{$pid}/cmdline";
+        if (is_readable($proc)) {
+            $raw = (string)@file_get_contents($proc);
+            return $raw === '' ? null : trim(str_replace("\0", ' ', $raw));
+        }
+        if (!function_exists('shell_exec')) {
+            return null;
+        }
+        $out = @shell_exec('ps -ww -o command= -p ' . (int)$pid . ' 2>/dev/null');
+        $out = is_string($out) ? trim($out) : '';
+        return $out === '' ? null : $out;
+    }
+
+    /** `start` runs `<bin> --env-file <env>`; the env file path is this site's own. */
+    public static function isHubCommand(string $command, string $bin, string $envFile): bool
+    {
+        return str_starts_with($command, $bin . ' ') && str_contains($command, ' --env-file ' . $envFile);
+    }
+
     protected function runningPid(): int
     {
         $file = $this->pidFile();
@@ -109,12 +145,12 @@ abstract class HubCommandBase extends ConsoleCommand
             return 0;
         }
         $pid = (int)trim((string)@file_get_contents($file));
-        return $this->pidAlive($pid) ? $pid : 0;
+        return $this->pidIsOurs($pid) ? $pid : 0;
     }
 
-    protected function binaryVersion(): ?string
+    protected function binaryVersion(?string $bin = null): ?string
     {
-        $bin = $this->binPath();
+        $bin ??= $this->binPath();
         if (!is_file($bin) || !function_exists('shell_exec')) {
             return null;
         }
@@ -476,16 +512,20 @@ abstract class HubCommandBase extends ConsoleCommand
             return 0;
         }
         $pid = (int)trim((string)file_get_contents($file));
-        if (!$this->pidAlive($pid)) {
+        if (!$this->pidIsOurs($pid)) {
             @unlink($file);
-            $io->note('Not running (removed a stale pid file).');
+            $note = $this->pidAlive($pid)
+                ? "Not running (pid {$pid} is another program now; removed the stale pid file)."
+                : 'Not running (removed a stale pid file).';
+            $io->note($note);
             return 0;
         }
         @posix_kill($pid, SIGTERM);
-        for ($i = 0; $i < 50 && $this->pidAlive($pid); $i++) {
+        // The hub gives open streams 5 seconds, then exits.
+        for ($i = 0; $i < 80 && $this->pidIsOurs($pid); $i++) {
             usleep(100_000);
         }
-        if ($this->pidAlive($pid)) {
+        if ($this->pidIsOurs($pid)) {
             @posix_kill($pid, SIGKILL);
         }
         @unlink($file);
@@ -610,21 +650,25 @@ abstract class HubCommandBase extends ConsoleCommand
             if (!is_file($found)) {
                 throw new \RuntimeException('No ' . basename($target) . ' found in ' . $source);
             }
-            // Copy then rename, so a running hub keeps its old inode.
+            // Stage next to the target and check it runs before replacing
+            // anything: a wrong-platform build leaves the working hub alone.
+            // Rename keeps a running hub on its old inode.
             $staged = $target . '.new';
             if (!@copy($found, $staged)) {
                 throw new \RuntimeException('Could not copy the binary to ' . $staged);
             }
             @chmod($staged, 0755);
+            $version = $this->binaryVersion($staged);
+            if ($version === null) {
+                @unlink($staged);
+                throw new \RuntimeException('The new binary does not run on this machine (' . PHP_OS_FAMILY . ' ' . php_uname('m') . '); the installed one was kept.');
+            }
             if (!@rename($staged, $target)) {
+                @unlink($staged);
                 throw new \RuntimeException('Could not move the binary into ' . $target);
             }
         } finally {
             $this->rrmdir($tmp);
-        }
-        $version = $this->binaryVersion();
-        if ($version === null) {
-            throw new \RuntimeException('The installed binary does not run on this machine (' . PHP_OS_FAMILY . ' ' . php_uname('m') . ').');
         }
         return $version;
     }

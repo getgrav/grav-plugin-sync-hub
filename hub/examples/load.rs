@@ -193,7 +193,7 @@ async fn main() {
         let topic = topics[i % a.topics].clone();
         let token = sign(
             a.subscriber.as_bytes(),
-            &Claims { v: 1, t: vec![topic.clone()], exp: unix_secs() + 3600, sub: None, name: None, p: None },
+            &Claims { v: 1, t: vec![topic.clone()], exp: unix_secs() + 3600, sub: None, name: None, p: None, jti: None },
         );
         let permit = gate.clone().acquire_owned().await.unwrap();
         let (totals, addr) = (totals.clone(), a.addr);

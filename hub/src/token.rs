@@ -1,7 +1,7 @@
 //! Subscriber tokens.
 //!
 //! A token is `base64url(payload_json) + "." + base64url(HMAC-SHA256(secret, base64url(payload_json)))`,
-//! with no padding. The payload is `{v: 1, t: [topics], exp: unix seconds, sub?, name?, p?}`.
+//! with no padding. The payload is `{v: 1, t: [topics], exp: unix seconds, sub?, name?, p?, jti?}`.
 //! Grav mints them in PHP with the subscriber secret; the hub only verifies.
 
 use base64::Engine;
@@ -26,6 +26,10 @@ pub struct Claims {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p: Option<bool>,
+    /// Random id of this token. Guests have no `sub`, so presence limits
+    /// count their entries by this instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jti: Option<String>,
 }
 
 impl Claims {
@@ -35,6 +39,16 @@ impl Claims {
 
     pub fn presence_allowed(&self) -> bool {
         self.p == Some(true)
+    }
+
+    /// Who presence entries and posts count against: the signed-in user, or
+    /// for a guest this token (by its `jti`, or its signature when it has none).
+    pub fn holder(&self, token: &str) -> String {
+        match (&self.sub, &self.jti) {
+            (Some(sub), _) if !sub.is_empty() => format!("sub:{sub}"),
+            (_, Some(jti)) if !jti.is_empty() => format!("jti:{jti}"),
+            _ => format!("sig:{}", token.rsplit_once('.').map(|(_, sig)| sig).unwrap_or(token)),
+        }
     }
 }
 
@@ -105,6 +119,7 @@ mod tests {
             sub: Some("andy".into()),
             name: Some("Andy".into()),
             p: Some(true),
+            jti: None,
         }
     }
 
@@ -177,5 +192,25 @@ mod tests {
         assert_eq!(c.sub.as_deref(), Some("andy"));
         assert_eq!(c.name.as_deref(), Some("Andy Miller"));
         assert!(c.presence_allowed());
+    }
+
+    #[test]
+    fn holder_comes_from_signed_claims() {
+        let mut c = claims(&["a"], 2_000);
+        assert_eq!(c.holder("x.sig"), "sub:andy");
+        c.sub = None;
+        c.jti = Some("r4nd0m".into());
+        assert_eq!(c.holder("x.sig"), "jti:r4nd0m");
+        c.jti = None;
+        assert_eq!(c.holder("payload.sig"), "sig:sig");
+    }
+
+    #[test]
+    fn php_tokens_with_a_jti_verify() {
+        // HubClient::mintToken() output for a guest, exp 2000, jti "abc".
+        let token = "eyJ2IjoxLCJ0IjpbImEiXSwiZXhwIjoyMDAwLCJwIjp0cnVlLCJqdGkiOiJhYmMifQ.65h4_9nwTRfjXjFAblv7KbXYV73W0ALUwOhDlgabPLo";
+        let c = verify(SECRET, token, 1_000).unwrap();
+        assert_eq!(c.jti.as_deref(), Some("abc"));
+        assert_eq!(c.holder(token), "jti:abc");
     }
 }

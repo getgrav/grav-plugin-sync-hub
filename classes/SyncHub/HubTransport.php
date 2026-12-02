@@ -34,9 +34,9 @@ use RocketTheme\Toolbox\Event\Event;
  *   Awareness: event = "awareness", data = payload plus sourceClientId.
  *   Crdt:      event = "doc", data = {channel: "doc", bytes: base64, serverTimeMs, clientId}.
  *
- * Tokens are minted only after Sync has decided the client may have the
- * config, name exactly the channel's topics, and carry presence rights
- * when the channel allows the user to publish.
+ * Tokens are minted only when the channel allows the user to subscribe,
+ * name exactly the channel's topics, and carry presence rights when the
+ * channel allows the user to publish.
  */
 final class HubTransport implements TransportInterface
 {
@@ -117,10 +117,16 @@ final class HubTransport implements TransportInterface
         if (!$this->isAvailable()) {
             return [];
         }
+        // The token is a subscription: never mint one the channel would
+        // refuse. No config here means the consumer falls back to polling,
+        // whose pull endpoint asks the channel the same question.
+        if (!$this->allowed($channel, $user, 'subscribe')) {
+            return [];
+        }
 
         $topics = $this->topicsFor($channel);
         $claims = self::identityClaims($user);
-        $claims['presence'] = $this->presenceAllowed($channel, $user);
+        $claims['presence'] = $this->allowed($channel, $user, 'publish');
 
         // Consumers can adjust what goes into the token, for example a
         // guest's display name: set $event['claims']['name'].
@@ -212,12 +218,13 @@ final class HubTransport implements TransportInterface
         return ['sub' => $username, 'name' => $name !== '' ? $name : $username];
     }
 
-    private function presenceAllowed(Channel $channel, ?UserInterface $user): bool
+    /** Sync's own access check for the channel; anything unexpected denies. */
+    private function allowed(Channel $channel, ?UserInterface $user, string $action): bool
     {
         try {
             /** @var \Grav\Plugin\Sync\Sync $sync */
             $sync = $this->grav['sync'];
-            return $sync->checkAccess($channel->id, $user, 'publish');
+            return $sync->checkAccess($channel->id, $user, $action);
         } catch (\Throwable) {
             return false;
         }

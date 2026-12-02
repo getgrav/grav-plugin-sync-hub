@@ -24,7 +24,7 @@ browser ── GET /events?topic=…&token=… ───────────
 browser ── POST /presence {token, topic, client_id, state} ─▶ (in memory: replay buffers, presence)
 ```
 
-- PHP mints a short-lived token for a channel's topics when a page asks Sync for its client config, and publishes every Sync message to the hub.
+- PHP mints a short-lived token for a channel's topics when a page asks Sync for its client config (only when the channel lets that user subscribe; otherwise there is no hub config and the page keeps polling, where the pull asks the channel the same question), and publishes every Sync message to the hub.
 - The browser opens `EventSource` on the hub with that token. Each event is `id: <n>` plus `data: {"topic", "event", "data", "ts"}`. Control events are `reset` (you missed something: refetch), `presence` and `auth-expired` (fetch a new token).
 - Topics are Sync channel ids as they are, for example `comments-pro:blog/post` and `comments-pro:blog/post:typing`. Collaborative editing rooms use `sync:<room>:doc` and `sync:<room>:aw`.
 
@@ -67,7 +67,7 @@ If port 3002 is taken (another site's hub, say), `start` moves to the next free 
 
 3. Put the hub behind your web server on the same origin as the site (snippets below). Browsers then reach it at `https://example.com/.well-known/grav-sync/events`, no CORS is needed, and TLS is the web server's.
 
-Other commands: `start`, `stop`, `status`, `logs` (the journal has the logs of a systemd service).
+Other commands: `start`, `stop`, `status`, `logs` (the journal has the logs of a systemd service). `start`, `status` and `stop` check that the pid in `hub.pid` is this site's hub (its command line is the site's binary with the site's `hub.env`) before they count it as running or signal it, so a pid reused by another program after a crash is left alone. `install` puts a new binary next to the old one and runs `--version` on it first; a binary that doesn't run here is refused and the installed one stays.
 
 ### nginx
 
@@ -134,11 +134,13 @@ The hub binary also takes flags or environment variables directly; `grav-sync-hu
 ## Security model
 
 - **Two secrets.** The publisher secret lets PHP publish and read `/stats`; it never leaves the server. The subscriber secret signs browser tokens; the hub refuses to start when they are the same, so a token can never be turned into publishing rights.
-- **Tokens.** `base64url(payload) . "." . base64url(HMAC-SHA256(subscriber_secret, base64url(payload)))`, with the payload `{v: 1, t: [topics], exp, sub?, name?, p?}`. A token names exact topics (no wildcards), expires (10 minutes by default), and carries presence rights (`p`) only when the channel lets the user publish. The hub checks the signature in constant time, the expiry, and that every topic a stream asks for is in the token.
+- **Tokens.** `base64url(payload) . "." . base64url(HMAC-SHA256(subscriber_secret, base64url(payload)))`, with the payload `{v: 1, t: [topics], exp, sub?, name?, p?, jti}`. A token is minted only when the channel lets the user subscribe, names exact topics (no wildcards), expires (10 minutes by default), carries presence rights (`p`) only when the channel lets the user publish, and has a random id (`jti`). The hub checks the signature in constant time, the expiry, and that every topic a stream asks for is in the token.
 - **Tokens in URLs.** `EventSource` can't send headers, so the token is in the query string, where proxies and access logs can record it. Tokens are short-lived and scoped to the topics one page needs; still, configure your proxy not to log `/events` query strings if that matters to you.
-- **Identity.** A presence entry's `sub` and `name` come only from the token, never from the request body (the hub refuses a body with unknown fields). A client id belongs to the identity that first used it, so another user can't change or remove someone else's entry. Guests have no `sub`, so guests can't be told apart from each other by the hub.
-- **When the token runs out** while a stream is open, the hub sends `event: auth-expired` and closes it; the client fetches a new token and resumes from its last event id.
-- **Limits.** 10,000 connections, 32 topics per stream, 256 KB publish bodies, 2 KB presence state, 5 presence posts per second per client id. All adjustable.
+- **Identity.** A presence entry's `sub` and `name` come only from the token, never from the request body (the hub refuses a body with unknown fields). A client id belongs to the identity that first used it, so another user can't change or remove someone else's entry. Guests have no `sub`, so the hub can't tell one guest's entries from another's; it counts a guest's posts and entries by the token's `jti` instead.
+- **When the token runs out** while a stream is open, the hub sends `event: auth-expired` and closes it, even when events are still waiting to be sent: nothing more goes out on an expired token. The client fetches a new token and resumes from its last event id.
+- **Slow readers.** A stream whose queue overflows drops what it still had queued and gets `reset` before anything newer, so its last event id never moves past a gap.
+- **Shutdown.** On SIGTERM or Ctrl-C the hub ends every stream, gives connections 5 seconds (`--shutdown-grace`) to finish, then exits. If a listener can't start (port taken, bad socket path, unreadable certificate) it exits at once with an error, so a service manager restarts it.
+- **Limits.** 10,000 connections, 32 topics per stream, 256 KB publish bodies, 2 KB presence state. Presence is limited per holder (the signed-in user, or for a guest the token): 20 posts a second and 32 entries, whatever client ids they name, plus 1,000 entries per topic and 20,000 for the whole hub. Over a limit the hub answers 429. All adjustable (`--presence-rate`, `--presence-per-holder`, `--presence-per-topic`, `--presence-max`).
 
 ## Performance
 
@@ -146,8 +148,8 @@ Measured on an Apple M4 Max (14 cores) with the load client on the same machine,
 
 | Subscribers | Delivered | Latency p50 / p99 | Hub CPU | Hub memory |
 | --- | --- | --- | --- | --- |
-| 5,000 on one topic (500,000 deliveries a second) | 15,000,000 of 15,000,000, no resets | 49 ms / 71 ms | 1.6 cores | 171 MiB with every stream open |
-| 1,000 topics with 5 each | 15,000 of 15,000 | 0.23 ms / 1.7 ms | 3% of a core | 171 MiB |
+| 5,000 on one topic (500,000 deliveries a second) | 15,000,000 of 15,000,000, no resets | 43 ms / 64 ms | 1.7 cores | 172 MiB with every stream open |
+| 1,000 topics with 5 each | 15,000 of 15,000 | 0.17 ms / 2.2 ms | 3% of a core | 172 MiB |
 
 Memory is about 34 KB per open stream, almost all of it connection buffers. On one busy topic latency is the time it takes to write one event to every stream; real sites spread readers over many pages, which is the second row.
 
@@ -155,7 +157,7 @@ Memory is about 34 KB per open stream, almost all of it connection buffers. On o
 
 - One process on one machine, everything in memory. A restart drops the replay buffers and presence: clients reconnect, receive `reset`, and refetch their state.
 - Replay keeps the last 200 events per topic for up to 10 minutes. A client that was away longer gets `reset` instead.
-- Events on one topic arrive in order. Across the topics of one stream, two events published at almost the same instant may arrive in either order.
+- Every stream gets events in id order, across all of its topics, replay included: one lock orders publishes and the start of each stream. A client never sees an id lower than one it already has, so resuming from its last id can't skip anything.
 
 ## Using the hub from a plugin
 
@@ -166,7 +168,7 @@ In the browser:
 ```js
 var hub = GravSyncHub.connect(config, {           // the whole Sync config, or its `hub` entry
   onEvent: function (name, data, topic, meta) {},  // a published message
-  onPresence: function (entry) {},                 // {topic, client_id, identity: {sub, name}, state} or {..., left: true}
+  onPresence: function (entry) {},                 // {topic, client_id, identity: {sub, name}, state, rev} or {..., left: true}
   onReset: function () {},                         // missed events: refetch your state
   onError: function (err) {},                      // err.reason 'auth' or 'unreachable': fall back to polling
   getConfig: function () { return fetch(configUrl).then(function (r) { return r.json(); }); }
@@ -176,7 +178,7 @@ hub.leave('comments-pro:blog/post:typing');
 hub.close();
 ```
 
-With `getConfig`, the client renews its token by itself when the hub says it expired. `setPresence` posts straight to the hub, repeats the state every half TTL while it is set, and leaves on `pagehide`.
+With `getConfig`, the client renews its token by itself when the hub says it expired. `setPresence` posts straight to the hub, repeats the state every half TTL while it is set, and leaves on `pagehide`. Every presence change carries a revision (`rev`), and so does the snapshot (`GET /presence` answers `{topic, rev, entries}`) the client fetches on each connect and after a `reset`: a snapshot older than a change already reported can't bring back someone who left, and anyone missing from a newer snapshot is reported with `left: true`, so peers who went away while the stream was down are tidied up.
 
 Directly: `$grav['sync_hub']` is a `HubClient` with `publish($topic, $event, $data)`, `publishBatch([...])`, `mintToken($topics, $sub, $name, $presence, $ttl)` and `stats()`.
 
@@ -195,7 +197,7 @@ public function onSyncHubTokenClaims(Event $event): void
 
 The event carries `channel`, `user`, `topics` and `claims` (`sub`, `name`, `presence`).
 
-**Collaborative editing.** `POST /api/v1/sync/hub/token` with `{route, lang?}` returns a token for a page's room topics (`sync:<room>:doc` and `sync:<room>:aw`) after checking the user can read the page, like `/sync/mercure/token`. Editing updates and awareness deltas pushed through Sync are forwarded to those topics as `{channel, bytes (base64), serverTimeMs, clientId}`.
+**Collaborative editing.** `POST /api/v1/sync/hub/token` with `{route, lang?}` returns a token for a page's room topics (`sync:<room>:doc` and `sync:<room>:aw`) after checking the user can read the page (`api.pages.read` and the page's own read rules), like `/sync/mercure/token`. Editing updates and awareness deltas pushed through Sync are forwarded to those topics as `{channel, bytes (base64), serverTimeMs, clientId}`.
 
 ## The hub
 
@@ -204,11 +206,14 @@ The source is in `hub/` (Rust: axum and tokio). It is left out of the plugin zip
 ```bash
 cd hub
 cargo test
+cargo clippy --all-targets -- -D warnings
 cargo run -- --publisher-secret … --subscriber-secret …
 scripts/build-release.sh          # every target into hub/dist/, with SHA-256 sums
 # load test: 5,000 subscribers on one topic, 100 publishes a second for 30 seconds
 cargo run --release --example load -- --publisher-secret … --subscriber-secret … --subscribers 5000 --topics 1 --rate 100 --seconds 30 --pid <hub pid>
 ```
+
+Outside `hub/`, `node tests/js/presence-order.mjs` checks the client's presence ordering, and `php tests/php/access.php` and `php tests/php/cli.php <binary>` check token minting and the CLI against a Grav site (`GRAV_ROOT`, default `~/workspace/grav-api`).
 
 Endpoints: `GET /events`, `POST /presence`, `GET /presence?topic=&token=`, `POST /publish`, `GET /stats` (publisher secret), `GET /healthz`. The optional Unix socket serves only `/publish`, `/stats` and `/healthz`.
 

@@ -37,10 +37,23 @@ pub struct Running {
 }
 
 impl Running {
-    pub async fn stop(self) {
+    /// Stop like the binary does: end the streams, then give connections
+    /// `grace` to finish before cutting them off.
+    pub async fn stop_within(self, grace: Duration) -> bool {
         self.state.hub.close_streams();
         let _ = self.shutdown.send(true);
-        let _ = self.task.await;
+        let mut task = self.task;
+        match tokio::time::timeout(grace, &mut task).await {
+            Ok(_) => true,
+            Err(_) => {
+                task.abort();
+                false
+            }
+        }
+    }
+
+    pub async fn stop(self) {
+        self.stop_within(Duration::from_secs(5)).await;
     }
 }
 

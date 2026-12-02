@@ -7,7 +7,7 @@
 //! the private routes plus /healthz.
 
 use crate::config::Config;
-use crate::hub::{ConnectionGuard, Hub, Identity, MAX_PRESENCE_STATE, PresenceError, SubscriberGuard, unix_secs};
+use crate::hub::{ConnectionGuard, Hub, Identity, MAX_PRESENCE_STATE, PresenceError, SubscriberGuard, Subscription, unix_secs};
 use crate::token::{self, Claims, TokenError};
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -26,9 +26,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::time::{Instant as TokioInstant, Interval, Sleep};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant as TokioInstant, Interval, Sleep};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 const MAX_TOPIC_LEN: usize = 512;
@@ -241,21 +241,67 @@ fn parse_events_query(raw: Option<&str>) -> EventsQuery {
 /// Most frames written in one go when several are waiting.
 const MAX_BATCH_FRAMES: usize = 64;
 
+type Signal = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// One subscriber's event stream. Polled by hyper whenever it can write.
 ///
-/// The stream's queue is read first and everything already waiting is
-/// written as one chunk; the expiry and keepalive timers are only looked at
-/// when nothing is waiting. Shutdown arrives as a close event in the same
-/// queue, so a delivery costs one wake-up and no shared locks.
-struct EventStream {
-    pending: VecDeque<Bytes>,
+/// Every poll first looks at shutdown, then the token's expiry, then the
+/// lag flag, and only then hands out data: a busy stream can't outlive its
+/// token or postpone a reset by always having something queued. Data is the
+/// replay first, then everything waiting in the queue as one chunk.
+pub(crate) struct EventStream {
+    preamble: Option<Bytes>,
+    replay: VecDeque<Bytes>,
     rx: mpsc::Receiver<Arc<crate::hub::Event>>,
     lagged: Arc<AtomicBool>,
     keepalive: Interval,
+    expires_at: TokioInstant,
+    /// Wakes the stream at `expires_at` when nothing else does.
     expiry: Pin<Box<Sleep>>,
+    shutdown: Signal,
     done: bool,
     _subscription: SubscriberGuard,
     _connection: ConnectionGuard,
+}
+
+impl EventStream {
+    pub(crate) fn new(
+        sub: Subscription,
+        connection: ConnectionGuard,
+        retry_ms: u64,
+        keepalive: Duration,
+        expires_at: TokioInstant,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> EventStream {
+        let mut replay = VecDeque::with_capacity(sub.replay.len() + 1);
+        if sub.reset {
+            replay.push_back(Bytes::from_static(RESET_FRAME));
+        }
+        replay.extend(sub.replay.iter().map(|e| e.frame.clone()));
+        let now = TokioInstant::now();
+        EventStream {
+            preamble: Some(Bytes::from(format!("retry: {retry_ms}\n: ok\n\n"))),
+            replay,
+            rx: sub.rx,
+            lagged: sub.lagged,
+            keepalive: tokio::time::interval_at(now + keepalive, keepalive),
+            expires_at,
+            expiry: Box::pin(tokio::time::sleep_until(expires_at)),
+            shutdown: Box::pin(async move {
+                // Also ends when the hub (the sender) is gone.
+                let _ = shutdown.wait_for(|closing| *closing).await;
+            }),
+            done: false,
+            _subscription: sub.guard,
+            _connection: connection,
+        }
+    }
+
+    /// Throw away everything older than now: the client refetches after `reset`.
+    fn drop_backlog(&mut self) {
+        self.replay.clear();
+        while self.rx.try_recv().is_ok() {}
+    }
 }
 
 impl Stream for EventStream {
@@ -263,11 +309,34 @@ impl Stream for EventStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
-        if let Some(b) = this.pending.pop_front() {
-            return Poll::Ready(Some(Ok(b)));
-        }
         if this.done {
             return Poll::Ready(None);
+        }
+        if this.shutdown.as_mut().poll(cx).is_ready() {
+            this.done = true;
+            return Poll::Ready(None);
+        }
+        // The clock decides; the timer only wakes an idle stream (it rounds
+        // to the next millisecond, so on its own it can be a poll late).
+        if this.expiry.as_mut().poll(cx).is_ready() || TokioInstant::now() >= this.expires_at {
+            // Nothing more goes out on this token, queued or not. Tell the
+            // client before closing, so it fetches a new token instead of
+            // reconnecting with the old one.
+            this.done = true;
+            this.drop_backlog();
+            return Poll::Ready(Some(Ok(Bytes::from_static(AUTH_EXPIRED_FRAME))));
+        }
+        if let Some(b) = this.preamble.take() {
+            return Poll::Ready(Some(Ok(b)));
+        }
+        // The queue overflowed: events were dropped, so what is still queued
+        // can't be delivered as if nothing happened. Drop it and reset.
+        if this.lagged.swap(false, Ordering::AcqRel) {
+            this.drop_backlog();
+            return Poll::Ready(Some(Ok(Bytes::from_static(RESET_FRAME))));
+        }
+        if let Some(b) = this.replay.pop_front() {
+            return Poll::Ready(Some(Ok(b)));
         }
 
         let mut first: Option<Bytes> = None;
@@ -275,7 +344,7 @@ impl Stream for EventStream {
         let mut n = 0;
         while n < MAX_BATCH_FRAMES {
             match this.rx.poll_recv(cx) {
-                Poll::Ready(Some(ev)) if !ev.close => {
+                Poll::Ready(Some(ev)) => {
                     let b = ev.frame.clone();
                     n += 1;
                     match (&mut first, &mut batch) {
@@ -289,16 +358,18 @@ impl Stream for EventStream {
                         (Some(_), Some(v)) => v.extend_from_slice(&b),
                     }
                 }
-                Poll::Ready(_) => {
+                Poll::Ready(None) => {
                     this.done = true;
                     break;
                 }
                 Poll::Pending => break,
             }
         }
-        // The queue overflowed at some point: events were dropped, so the
-        // client has to refetch. Sent once the backlog is written.
-        if first.is_none() && !this.done && this.lagged.swap(false, Ordering::AcqRel) {
+        // An event dropped while this batch was read is older than the
+        // newest one in it: sending the batch would move the client's
+        // Last-Event-ID past the gap. Reset instead.
+        if this.lagged.swap(false, Ordering::AcqRel) {
+            this.drop_backlog();
             return Poll::Ready(Some(Ok(Bytes::from_static(RESET_FRAME))));
         }
         if let Some(v) = batch {
@@ -309,12 +380,6 @@ impl Stream for EventStream {
         }
         if this.done {
             return Poll::Ready(None);
-        }
-        if this.expiry.as_mut().poll(cx).is_ready() {
-            // Tell the client before closing, so it fetches a new token
-            // instead of reconnecting with the old one.
-            this.done = true;
-            return Poll::Ready(Some(Ok(Bytes::from_static(AUTH_EXPIRED_FRAME))));
         }
         if this.keepalive.poll_tick(cx).is_ready() {
             return Poll::Ready(Some(Ok(Bytes::from_static(KEEPALIVE_FRAME))));
@@ -350,7 +415,8 @@ async fn events(State(st): State<Shared>, headers: HeaderMap, RawQuery(raw): Raw
         return error(StatusCode::FORBIDDEN, "token does not allow every requested topic");
     }
     let Some(connection) = st.hub.connect() else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "too many connections");
+        let msg = if st.hub.is_shutting_down() { "shutting down" } else { "too many connections" };
+        return error(StatusCode::SERVICE_UNAVAILABLE, msg);
     };
 
     // The header (sent by the browser on its own reconnects) wins over the
@@ -366,26 +432,9 @@ async fn events(State(st): State<Shared>, headers: HeaderMap, RawQuery(raw): Raw
     };
 
     let sub = st.hub.subscribe(&q.topics, last_id);
-    let mut pending = VecDeque::with_capacity(sub.replay.len() + 2);
-    pending.push_back(Bytes::from(format!("retry: {}\n: ok\n\n", st.retry_ms)));
-    if sub.reset {
-        pending.push_back(Bytes::from_static(RESET_FRAME));
-    }
-    pending.extend(sub.replay.iter().map(|e| e.frame.clone()));
-
-
-    let now = TokioInstant::now();
-    let until_expiry = Duration::from_secs(claims.exp.saturating_sub(unix_secs()));
-    let body = EventStream {
-        pending,
-        rx: sub.rx,
-        lagged: sub.lagged,
-        keepalive: tokio::time::interval_at(now + st.keepalive, st.keepalive),
-        expiry: Box::pin(tokio::time::sleep_until(now + until_expiry)),
-        done: false,
-        _subscription: sub.guard,
-        _connection: connection,
-    };
+    let expires_at = TokioInstant::now() + Duration::from_secs(claims.exp.saturating_sub(unix_secs()));
+    let body =
+        EventStream::new(sub, connection, st.retry_ms, st.keepalive, expires_at, st.hub.shutdown_signal());
 
     Response::builder()
         .status(StatusCode::OK)
@@ -439,7 +488,10 @@ async fn presence_post(State(st): State<Shared>, body: Bytes) -> Response {
     if !valid_client_id(&b.client_id) {
         return error(StatusCode::BAD_REQUEST, "client_id must be 1 to 64 letters, digits, - _ . or :");
     }
-    if !st.hub.check_rate(&b.client_id) {
+    // Limits count against the signed-in user, or for a guest the token
+    // itself: never the client id, which the caller picks.
+    let holder = claims.holder(&b.token);
+    if !st.hub.check_rate(&holder) {
         return error(StatusCode::TOO_MANY_REQUESTS, "slow down");
     }
     // Identity comes from the signed token only, never from the body.
@@ -455,11 +507,12 @@ async fn presence_post(State(st): State<Shared>, body: Bytes) -> Response {
             return error(StatusCode::PAYLOAD_TOO_LARGE, "state is too large");
         }
         let ttl = b.ttl.map(|s| Duration::from_secs(s.clamp(5, 300))).unwrap_or(st.hub.presence_ttl);
-        st.hub.set_presence(&b.topic, &b.client_id, identity, state, ttl)
+        st.hub.set_presence(&b.topic, &b.client_id, identity, &holder, state, ttl)
     };
     match result {
         Ok(()) => axum::Json(json!({ "ok": true })).into_response(),
         Err(PresenceError::NotOwner) => error(StatusCode::FORBIDDEN, "client_id belongs to someone else"),
+        Err(PresenceError::TooMany) => error(StatusCode::TOO_MANY_REQUESTS, "too many presence entries"),
     }
 }
 
@@ -475,7 +528,8 @@ async fn presence_get(State(st): State<Shared>, RawQuery(raw): RawQuery) -> Resp
     if !claims.allows(topic) {
         return error(StatusCode::FORBIDDEN, "token does not allow this topic");
     }
-    axum::Json(json!({ "topic": topic, "entries": st.hub.presence_snapshot(topic) })).into_response()
+    let snap = st.hub.presence_snapshot(topic);
+    axum::Json(json!({ "topic": topic, "rev": snap.rev, "entries": snap.entries })).into_response()
 }
 
 #[cfg(test)]
@@ -518,4 +572,108 @@ mod tests {
         h.insert(header::AUTHORIZATION, HeaderValue::from_static("publisher-secret-123"));
         assert!(!st.publisher_ok(&h));
     }
+
+    use crate::hub::QUEUE_CAPACITY;
+    use futures_util::StreamExt;
+
+    fn test_hub() -> Arc<Hub> {
+        Hub::new(&Config::for_secrets("publisher-secret-123", "subscriber-secret-456"))
+    }
+
+    fn stream(hub: &Arc<Hub>, sub: Subscription, expires_in: Duration) -> EventStream {
+        let conn = hub.connect().unwrap();
+        EventStream::new(sub, conn, 1000, Duration::from_secs(60), TokioInstant::now() + expires_in, hub.shutdown_signal())
+    }
+
+    async fn next(s: &mut EventStream) -> Option<Vec<u8>> {
+        tokio::time::timeout(Duration::from_secs(2), s.next()).await.unwrap().map(|r| r.unwrap().to_vec())
+    }
+
+    #[tokio::test]
+    async fn an_expired_token_gets_nothing_more_even_with_data_waiting() {
+        let hub = test_hub();
+        let start = hub.last_id();
+        for i in 0..3 {
+            hub.publish("a", "x", &json!(i));
+        }
+        let sub = hub.subscribe(&["a".into()], Some(start));
+        assert_eq!(sub.replay.len(), 3);
+        for i in 0..10 {
+            hub.publish("a", "x", &json!(i));
+        }
+        // Replay and live events are both waiting when the token runs out.
+        let mut s = stream(&hub, sub, Duration::ZERO);
+        assert_eq!(next(&mut s).await.unwrap(), AUTH_EXPIRED_FRAME);
+        assert!(next(&mut s).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_busy_stream_still_expires() {
+        let hub = test_hub();
+        let sub = hub.subscribe(&["a".into()], None);
+        let mut s = stream(&hub, sub, Duration::from_millis(300));
+        let _ = next(&mut s).await; // retry preamble
+        let started = std::time::Instant::now();
+        loop {
+            // Keep the queue from ever being empty.
+            for i in 0..5 {
+                hub.publish("a", "x", &json!(i));
+            }
+            let frame = next(&mut s).await.unwrap();
+            if frame == AUTH_EXPIRED_FRAME {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(2), "still delivering after expiry");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(next(&mut s).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_overflowed_queue_resets_before_delivering_more() {
+        let hub = test_hub();
+        let sub = hub.subscribe(&["a".into()], None);
+        for i in 0..QUEUE_CAPACITY + 10 {
+            hub.publish("a", "x", &json!(i));
+        }
+        let mut s = stream(&hub, sub, Duration::from_secs(60));
+        assert!(next(&mut s).await.unwrap().starts_with(b"retry: "));
+        // Reset straight away; the obsolete backlog is gone.
+        assert_eq!(next(&mut s).await.unwrap(), RESET_FRAME);
+        let id = hub.publish("a", "x", &json!("after"));
+        let frame = String::from_utf8(next(&mut s).await.unwrap()).unwrap();
+        assert!(frame.starts_with(&format!("id: {id}\n")), "{frame}");
+        assert_eq!(frame.matches("id: ").count(), 1, "only the new event: {frame}");
+    }
+
+    #[tokio::test]
+    async fn an_overflow_during_traffic_resets_before_later_ids() {
+        // Keep the queue busy, overflow it, keep publishing: the next thing
+        // the stream sends after the overflow is a reset, never later ids.
+        let hub = test_hub();
+        let sub = hub.subscribe(&["a".into()], None);
+        let mut s = stream(&hub, sub, Duration::from_secs(60));
+        let _ = next(&mut s).await; // retry preamble
+        hub.publish("a", "x", &json!(0));
+        assert!(next(&mut s).await.unwrap().starts_with(b"id: "));
+        for i in 0..QUEUE_CAPACITY * 2 {
+            hub.publish("a", "x", &json!(i));
+        }
+        assert_eq!(next(&mut s).await.unwrap(), RESET_FRAME);
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_a_stream_whose_queue_is_full() {
+        let hub = test_hub();
+        let sub = hub.subscribe(&["a".into()], None);
+        let lagged = sub.lagged.clone();
+        for i in 0..QUEUE_CAPACITY + 10 {
+            hub.publish("a", "x", &json!(i));
+        }
+        assert!(lagged.load(Ordering::Acquire), "queue is full");
+        let mut s = stream(&hub, sub, Duration::from_secs(60));
+        hub.close_streams();
+        assert!(next(&mut s).await.is_none());
+    }
 }
+
